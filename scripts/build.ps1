@@ -29,22 +29,11 @@ if (-not (Test-Path depot_tools)) {
 }
 $env:PATH = "$WorkDir\depot_tools;$env:PATH"
 
-# Debugging Tools for Windows: needed by gn gen (vs_toolchain.py copies dbghelp.dll). Checked on every
-# run because it is machine state, not part of the saved work dir.
-$Dbghelp = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\dbghelp.dll"
-if (-not (Test-Path $Dbghelp)) {
-    $PSNativeCommandUseErrorActionPreference = $false  # winget's exit code is unreliable; the file check decides
-    winget install --id Microsoft.WindowsSDK.10.0.26100 --force --silent --disable-interactivity `
-        --accept-package-agreements --accept-source-agreements `
-        --override '/features OptionId.WindowsDesktopDebuggers /quiet /norestart'
-    $PSNativeCommandUseErrorActionPreference = $true
-    if (-not (Test-Path $Dbghelp)) { throw "Debugging Tools for Windows introuvables : $Dbghelp" }
-}
-
 # Sources, patches and gn gen, once per version.
 # shortcut: the marker holds only the version; delete it locally to re-apply changed patches.
 $Marker = "$WorkDir\setup-done.txt"
-if ((Get-Content $Marker -ErrorAction Ignore) -ne $Version) {
+$Fresh = (Get-Content $Marker -ErrorAction Ignore) -ne $Version
+if ($Fresh) {
     gclient --version  # first run bootstraps depot_tools' python/git
     # PGO profiles are required by is_official_build.
     @"
@@ -70,6 +59,26 @@ is_official_build = true
 symbol_level = 0
 target_cpu = "x64"
 '@ | Set-Content src\out\Default\args.gn -Encoding utf8NoBOM
+}
+
+# Windows SDK at the exact version this Chromium wants (headers/libs + Debugging Tools for dbghelp.dll).
+# Checked on every run: it is machine state, not part of the saved work dir, and compiling uses it.
+$Sdk = [regex]::Match((Get-Content src\build\vs_toolchain.py -Raw), "SDK_VERSION = '([\d.]+)'").Groups[1].Value
+if (-not $Sdk) { throw 'SDK_VERSION introuvable dans src\build\vs_toolchain.py' }
+$Kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+$Needed = "$Kits\Include\$Sdk\um\windows.h", "$Kits\Lib\$Sdk\um\x64\kernel32.lib", "$Kits\Debuggers\x64\dbghelp.dll"
+if ($Needed | Where-Object { -not (Test-Path $_) }) {
+    $Id = 'Microsoft.WindowsSDK.' + ($Sdk -replace '\.0$')  # 10.0.28000.0 -> Microsoft.WindowsSDK.10.0.28000
+    $PSNativeCommandUseErrorActionPreference = $false  # winget's exit code is unreliable; the file check decides
+    winget install --id $Id --force --silent --disable-interactivity `
+        --accept-package-agreements --accept-source-agreements `
+        --override '/features OptionId.DesktopCPPx86 OptionId.DesktopCPPx64 OptionId.SigningTools OptionId.WindowsDesktopDebuggers /quiet /norestart'
+    $PSNativeCommandUseErrorActionPreference = $true
+    $Missing = $Needed | Where-Object { -not (Test-Path $_) }
+    if ($Missing) { throw "Windows SDK $Sdk incomplet après installation ($Id) : $Missing" }
+}
+
+if ($Fresh) {
     Push-Location src
     gn gen out\Default
     Pop-Location
