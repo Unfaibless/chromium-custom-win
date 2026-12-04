@@ -4,7 +4,8 @@
 # (CI stages); without it the build runs to the end. Writes done=true|false to GITHUB_OUTPUT.
 param(
     [string]$WorkDir = "$PSScriptRoot\..\work",
-    [Nullable[datetime]]$StopAt
+    [Nullable[datetime]]$StopAt,
+    [int]$Jobs  # parallel compile jobs; 0 = autoninja's default. Lower it if RAM runs out.
 )
 
 $ErrorActionPreference = 'Stop'
@@ -105,7 +106,8 @@ if ($StopAt -and $Timeout -le 0) {
 } else {
     Set-Location "$WorkDir\src"
     $PSNativeCommandUseErrorActionPreference = $false
-    python3 $Timer $Timeout "$WorkDir\depot_tools\autoninja.py" -C out\Default chrome
+    $J = if ($Jobs) { '-j', $Jobs } else { @() }
+    python3 $Timer $Timeout "$WorkDir\depot_tools\autoninja.py" @J -C out\Default chrome
     $Code = $LASTEXITCODE
     $PSNativeCommandUseErrorActionPreference = $true
     # autoninja.py dies at once on Ctrl+Break; siso/ninja keep shutting down after it.

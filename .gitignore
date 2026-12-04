@@ -1,2 +1,4 @@
 /work/
 .claude/
+*.zip
+*.sha256
