@@ -1,0 +1,70 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - version.txt
+      - patches/**
+
+permissions:
+  contents: read
+
+# Free runners stop a job after 6 h, so the build is split into chained stages (see stage.yml).
+# Each stage runs only if the previous one did not finish the build.
+jobs:
+  stage1:
+    uses: ./.github/workflows/stage.yml
+    with:
+      first: true
+  stage2:
+    needs: stage1
+    if: needs.stage1.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+  stage3:
+    needs: stage2
+    if: needs.stage2.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+  stage4:
+    needs: stage3
+    if: needs.stage3.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+  stage5:
+    needs: stage4
+    if: needs.stage4.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+  stage6:
+    needs: stage5
+    if: needs.stage5.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+  stage7:
+    needs: stage6
+    if: needs.stage6.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+  stage8:
+    needs: stage7
+    if: needs.stage7.outputs.done != 'true'
+    uses: ./.github/workflows/stage.yml
+
+  release:
+    needs: [stage1, stage2, stage3, stage4, stage5, stage6, stage7, stage8]
+    # Stages after the one that finished are skipped, not failed.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release files (missing if 8 stages were not enough)
+        uses: actions/download-artifact@v4
+        with:
+          name: release
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(tr -d '[:space:]' < version.txt)
+          gh release view "v$v" >/dev/null 2>&1 || gh release create "v$v" --title "Chromium $v" --notes "Chromium $v win64"
+          gh release upload "v$v" "chrome-$v-win64.zip" "chrome-$v-win64.zip.sha256" --clobber

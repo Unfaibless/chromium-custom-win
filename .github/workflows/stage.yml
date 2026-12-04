@@ -1,0 +1,79 @@
+# One build stage: restores the work dir saved by the previous stage, builds until ~4h30 into the job,
+# then saves the work dir again (or, once chrome is built, uploads the release files).
+name: stage
+
+on:
+  workflow_call:
+    inputs:
+      first:
+        type: boolean
+        default: false
+    outputs:
+      done:
+        value: ${{ jobs.stage.outputs.done }}
+
+jobs:
+  stage:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare
+        shell: pwsh
+        run: |
+          # The last ~90 min of the 6 h job are kept for compressing and uploading the work dir.
+          "STOP_AT=$([DateTime]::UtcNow.AddMinutes(270).ToString('o'))" >> $env:GITHUB_ENV
+          # Short path at the root of the workspace drive: Chromium hits Windows path length limits.
+          "WORK=$((Get-Item $env:GITHUB_WORKSPACE).PSDrive.Root)cr" >> $env:GITHUB_ENV
+          # Free disk space: preinstalled tools the Chromium build never uses.
+          foreach ($d in 'C:\Android', 'C:\hostedtoolcache', 'C:\Strawberry', 'C:\msys64', 'C:\Miniconda', 'C:\ghcup') {
+            if (Test-Path $d) { cmd /c rmdir /s /q $d }
+          }
+          Get-PSDrive -PSProvider FileSystem
+          exit 0
+
+      - name: Download state
+        if: ${{ !inputs.first }}
+        uses: actions/download-artifact@v4
+        with:
+          name: state
+          path: ${{ runner.temp }}
+
+      - name: Extract state
+        if: ${{ !inputs.first }}
+        shell: pwsh
+        run: |
+          7z x "$env:RUNNER_TEMP\state.7z" "-o$(Split-Path $env:WORK)" -y -bso0 -bsp0
+          Remove-Item "$env:RUNNER_TEMP\state.7z"
+
+      - name: Build
+        id: build
+        shell: pwsh
+        run: ./scripts/build.ps1 -WorkDir $env:WORK -StopAt $env:STOP_AT
+
+      # 7z keeps file times, which the incremental build relies on.
+      - name: Compress state
+        if: steps.build.outputs.done == 'false'
+        shell: pwsh
+        run: 7z a "$env:RUNNER_TEMP\state.7z" $env:WORK -mx=1 -bso0 -bsp0
+
+      - name: Upload state
+        if: steps.build.outputs.done == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: state
+          path: ${{ runner.temp }}/state.7z
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+      - name: Upload release files
+        if: steps.build.outputs.done == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: chrome-*-win64.zip*
+          compression-level: 0
