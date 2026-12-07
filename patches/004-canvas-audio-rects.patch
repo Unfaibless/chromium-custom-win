@@ -336,10 +336,10 @@ index 3200c4522c..54e64b44f8 100644
  
    if (IsContextCleared() ||
 diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
-index c6ce668202..a9fd2d6baa 100644
+index 260afae2ad..def0fa3552 100644
 --- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 +++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
-@@ -5528,6 +5528,18 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
+@@ -5530,6 +5530,18 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
      }
      ContextGL()->ReadPixels(x, y, width, height, format, type, data);
    }

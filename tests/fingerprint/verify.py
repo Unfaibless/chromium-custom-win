@@ -18,6 +18,8 @@ import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHROME = sys.argv[1] if len(sys.argv) > 1 else r"D:\cr\src\out\Default\chrome.exe"
+# WebGPU info.device stays empty, as in stock Chrome (not exposed to pages).
+RTX2080 = "ANGLE (NVIDIA, NVIDIA GeForce RTX 2080 (0x00001E82) Direct3D11 vs_5_0 ps_5_0, D3D11)"
 RUNS = {
     "A": ["--fingerprint=1001", "--fingerprint-platform=windows", "--fingerprint-brand=Chrome",
           "--fingerprint-memory=8", "--fingerprint-hardware-concurrency=12", "--timezone=Europe/Brussels"],
@@ -27,6 +29,7 @@ RUNS = {
           "--fingerprint-memory=16", "--fingerprint-hardware-concurrency=8", "--timezone=America/New_York"],
     "mac": ["--fingerprint=1001", "--fingerprint-platform=macos"],
     "seed": ["--fingerprint=3003"],  # no explicit CPU/RAM/GPU flags
+    "explicit": ["--fingerprint=1001", "--fingerprint-gpu-renderer=" + RTX2080],
     "real": [],
 }
 # Values a seed (or the launcher's per-profile flags) must change.
@@ -101,6 +104,11 @@ def main():
             failures.append(f"{name}: timezone {data[name]['window'].get('timezone')!r}, expected {want!r}")
     if "Apple" not in str(data["mac"]["window"].get("webglRenderer")):
         failures.append(f"mac: webglRenderer not Apple: {data['mac']['window'].get('webglRenderer')!r}")
+    explicit = data["explicit"]["window"]
+    for key, want in (("webglRenderer", "Google Inc. (NVIDIA) | " + RTX2080),
+                      ("webgpu", "nvidia | turing | ")):
+        if explicit.get(key) != want:
+            failures.append(f"explicit: {key} {explicit.get(key)!r}, expected {want!r}")
     seed, real_win = data["seed"]["window"], data["real"]["window"]
     if seed.get("hardwareConcurrency") not in (4, 6, 8, 12):
         failures.append(f"seed: hardwareConcurrency {seed.get('hardwareConcurrency')!r} not derived")

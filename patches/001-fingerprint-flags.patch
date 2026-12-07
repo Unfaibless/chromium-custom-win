@@ -36,10 +36,10 @@ index debd85e087..2624a94c51 100644
      "fetch/fetch_api_request_body_mojom_traits.cc",
 diff --git a/third_party/blink/common/fingerprint/fingerprint.cc b/third_party/blink/common/fingerprint/fingerprint.cc
 new file mode 100644
-index 0000000000..c54876a4e5
+index 0000000000..0c3f976f9b
 --- /dev/null
 +++ b/third_party/blink/common/fingerprint/fingerprint.cc
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,466 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -80,6 +80,7 @@ index 0000000000..c54876a4e5
 +  std::optional<int> memory_gb;
 +  Platform platform = Platform::kNative;
 +  std::string brand;
++  std::string gpu_vendor, gpu_renderer, gpu_device_id;
 +};
 +
 +Config MakeConfig() {
@@ -140,6 +141,10 @@ index 0000000000..c54876a4e5
 +    config.platform = Platform::kLinux;
 +  }
 +
++  config.gpu_vendor = cl.GetSwitchValueASCII(kGpuVendor);
++  config.gpu_renderer = cl.GetSwitchValueASCII(kGpuRenderer);
++  config.gpu_device_id = cl.GetSwitchValueASCII(kGpuDeviceId);
++
 +  std::string brand = cl.GetSwitchValueASCII(kBrand);
 +  if (base::EqualsCaseInsensitiveASCII(brand, "chrome")) {
 +    config.brand = "Google Chrome";
@@ -171,15 +176,15 @@ index 0000000000..c54876a4e5
 +#define FP_NVIDIA(model, id, arch)                       \
 +  {"nvidia", arch, "NVIDIA GeForce " model,              \
 +   "ANGLE (NVIDIA, NVIDIA GeForce " model " (" id        \
-+   ") Direct3D11 vs_5_0 ps_5_0, D3D11)", nullptr}
++   ") Direct3D11 vs_5_0 ps_5_0, D3D11)", nullptr, id}
 +#define FP_AMD(model, id, arch)              \
 +  {"amd", arch, "AMD Radeon " model,         \
 +   "ANGLE (AMD, AMD Radeon " model " (" id   \
-+   ") Direct3D11 vs_5_0 ps_5_0, D3D11)", nullptr}
++   ") Direct3D11 vs_5_0 ps_5_0, D3D11)", nullptr, id}
 +#define FP_INTEL(model, id, arch)            \
 +  {"intel", arch, "Intel(R) " model,         \
 +   "ANGLE (Intel, Intel(R) " model " (" id   \
-+   ") Direct3D11 vs_5_0 ps_5_0, D3D11)", nullptr}
++   ") Direct3D11 vs_5_0 ps_5_0, D3D11)", nullptr, id}
 +
 +// Common Windows desktop GPUs; device ids checked against pci.ids.
 +constexpr auto kGpus = std::to_array<GpuProfile>({
@@ -223,7 +228,7 @@ index 0000000000..c54876a4e5
 +});
 +
 +// Apple Silicon as Chrome on macOS reports it (ANGLE Metal, Dawn "metal-3").
-+#define FP_APPLE(model)                                  {"apple", "metal-3", "Apple " model,                    "ANGLE (Apple, ANGLE Metal Renderer: Apple " model     ", Unspecified Version)",                              "Google Inc. (Apple)"}
++#define FP_APPLE(model)                                  {"apple", "metal-3", "Apple " model,                    "ANGLE (Apple, ANGLE Metal Renderer: Apple " model     ", Unspecified Version)",                              "Google Inc. (Apple)", nullptr}
 +constexpr auto kAppleGpus = std::to_array<GpuProfile>({
 +    FP_APPLE("M1"),
 +    FP_APPLE("M1 Pro"),
@@ -318,7 +323,9 @@ index 0000000000..c54876a4e5
 +  return Get().brand;
 +}
 +
-+const GpuProfile* GpuFor(std::string_view real_name) {
++namespace {
++
++const GpuProfile* SeededGpu(std::string_view real_name) {
 +  if (!Enabled(Kind::kGpu)) {
 +    return nullptr;
 +  }
@@ -359,6 +366,70 @@ index 0000000000..c54876a4e5
 +    return nullptr;
 +  }
 +  return candidates[Hash(kDomainGpu, 0) % count];
++}
++
++// GPU from the --fingerprint-gpu-* flags; parts not given come from the
++// renderer string, else from the seeded pick.
++struct ExplicitGpu {
++  explicit ExplicitGpu(const GpuProfile* seeded) {
++    const Config& c = Get();
++    std::string_view r = c.gpu_renderer;
++    // "ANGLE (<Vendor>, <name> (0x<id>) Direct3D11 ..."
++    size_t open = r.find('('), comma = r.find(", ");
++    std::string_view maker =
++        open != r.npos && comma != r.npos && comma > open
++            ? r.substr(open + 1, comma - open - 1)
++            : std::string_view();
++    std::string_view rest =
++        comma != r.npos ? r.substr(comma + 2) : std::string_view();
++    size_t id_at = rest.find(" (0x");
++    size_t name_end = std::min(id_at, rest.find(" Direct3D"));
++    angle = r.empty() ? (seeded ? seeded->angle : "") : c.gpu_renderer;
++    gl_vendor = !c.gpu_vendor.empty() ? c.gpu_vendor
++                : !maker.empty()      ? "Google Inc. (" + std::string(maker) + ")"
++                : seeded && seeded->gl_vendor ? seeded->gl_vendor
++                                              : "";
++    name = !rest.empty() ? std::string(rest.substr(0, name_end))
++           : seeded      ? seeded->name
++                         : "";
++    if (!c.gpu_device_id.empty()) {
++      device_id = c.gpu_device_id;
++    } else if (id_at != rest.npos) {
++      size_t id_end = rest.find(')', id_at);
++      device_id = std::string(rest.substr(id_at + 2, id_end - id_at - 2));
++    } else if (seeded && seeded->device_id) {
++      device_id = seeded->device_id;
++    }
++    auto [fam_vendor, fam_arch] =
++        r.empty() ? std::pair<const char*, const char*>(nullptr, nullptr)
++                  : Family(base::ToLowerASCII(r));
++    vendor = fam_vendor ? fam_vendor
++             : !maker.empty() ? base::ToLowerASCII(maker)
++             : seeded ? seeded->vendor : "";
++    architecture = fam_arch ? fam_arch
++                   : r.empty() && seeded ? seeded->architecture : "";
++    auto or_null = [](const std::string& s) {
++      return s.empty() ? nullptr : s.c_str();
++    };
++    profile = {vendor.c_str(), architecture.c_str(), name.c_str(),
++               or_null(angle), or_null(gl_vendor), or_null(device_id)};
++  }
++  std::string vendor, architecture, name, angle, gl_vendor, device_id;
++  GpuProfile profile;
++};
++
++}  // namespace
++
++const GpuProfile* GpuFor(std::string_view real_name) {
++  const Config& c = Get();
++  const GpuProfile* seeded = SeededGpu(real_name);
++  if ((c.gpu_vendor.empty() && c.gpu_renderer.empty() &&
++       c.gpu_device_id.empty()) ||
++      c.disabled[static_cast<int>(Kind::kGpu)]) {
++    return seeded;
++  }
++  static const base::NoDestructor<ExplicitGpu> gpu(seeded);
++  return &gpu->profile;
 +}
 +
 +void PerturbPixels(base::span<uint8_t> pixels,
@@ -449,10 +520,10 @@ index 5fa29cbf5c..49f00ef718 100644
      "fingerprinting_protection/noise_token.h",
 diff --git a/third_party/blink/public/common/fingerprint/fingerprint.h b/third_party/blink/public/common/fingerprint/fingerprint.h
 new file mode 100644
-index 0000000000..10d4d73df9
+index 0000000000..26aa97f0f0
 --- /dev/null
 +++ b/third_party/blink/public/common/fingerprint/fingerprint.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,108 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -487,12 +558,19 @@ index 0000000000..10d4d73df9
 +// --fingerprint-hardware-concurrency=<n>
 +inline constexpr char kHardwareConcurrency[] =
 +    "fingerprint-hardware-concurrency";
++// Explicit GPU, overriding the seeded pick: UNMASKED_VENDOR_WEBGL,
++// UNMASKED_RENDERER_WEBGL (full ANGLE string) and the PCI device id, e.g.
++// 0x1E82. Missing parts are derived from the renderer string when given.
++inline constexpr char kGpuVendor[] = "fingerprint-gpu-vendor";
++inline constexpr char kGpuRenderer[] = "fingerprint-gpu-renderer";
++inline constexpr char kGpuDeviceId[] = "fingerprint-gpu-device-id";
 +// --disable-spoofing=font,audio,canvas,clientrects,gpu: kinds left real.
 +inline constexpr char kDisableSpoofing[] = "disable-spoofing";
 +
 +// Switches the browser forwards to renderer processes.
 +inline constexpr const char* kRendererSwitches[] = {
 +    kFingerprint,          kPlatform, kBrand, kMemory, kHardwareConcurrency,
++    kGpuVendor,            kGpuRenderer, kGpuDeviceId,
 +    kDisableSpoofing,
 +};
 +
@@ -513,8 +591,9 @@ index 0000000000..10d4d73df9
 +  const char* vendor;        // WebGPU vendor: "nvidia", "amd", "intel", "apple"
 +  const char* architecture;  // WebGPU architecture, e.g. "ampere"
 +  const char* name;          // e.g. "NVIDIA GeForce RTX 3060"
-+  const char* angle;         // full UNMASKED_RENDERER_WEBGL string
++  const char* angle;         // UNMASKED_RENDERER_WEBGL, nullptr = keep real
 +  const char* gl_vendor;     // UNMASKED_VENDOR_WEBGL, nullptr = keep real
++  const char* device_id;     // PCI id, e.g. "0x00002882"; nullptr = none
 +};
 +
 +// Fake GPU for this profile, or nullptr to report the real one (GPU

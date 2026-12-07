@@ -91,7 +91,7 @@ async function probe() {
   await run("webgpu", async () => {
     if (!navigator.gpu) return "none";
     const a = await navigator.gpu.requestAdapter();
-    return a ? a.info.vendor + " | " + a.info.architecture : "no adapter";
+    return a ? a.info.vendor + " | " + a.info.architecture + " | " + a.info.device : "no adapter";
   });
   await run("timezone", () => Intl.DateTimeFormat().resolvedOptions().timeZone + " " +
     new Date(2026, 0, 15).getTimezoneOffset() + "/" + new Date(2026, 6, 15).getTimezoneOffset());
