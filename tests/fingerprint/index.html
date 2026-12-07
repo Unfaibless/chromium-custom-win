@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>fingerprint probe</title>
+<div id="box" style="font: 15px Arial; width: 333.3px; padding: 3.7px">
+  Fingerprint <span>probe</span> <b>rects</b> 123
+</div>
+<script src="probe.js"></script>
+<script>
+async function windowOnly() {
+  const out = {};
+  const run = async (key, fn) => {
+    try { out[key] = await fn(); } catch (e) { out[key] = "ERR " + e; }
+  };
+  await run("htmlCanvasDataURL", () => {
+    const c = document.createElement("canvas");
+    c.width = 220; c.height = 60;
+    draw2d(c.getContext("2d"));
+    return sha(c.toDataURL());
+  });
+  await run("htmlCanvasImageData", () => {
+    const c = document.createElement("canvas");
+    c.width = 220; c.height = 60;
+    const ctx = c.getContext("2d");
+    draw2d(ctx);
+    return sha(ctx.getImageData(0, 0, 220, 60).data);
+  });
+  await run("audio", async () => {
+    const ctx = new OfflineAudioContext(1, 5000, 44100);
+    const osc = ctx.createOscillator();
+    osc.type = "triangle";
+    osc.frequency.value = 10000;
+    const comp = ctx.createDynamicsCompressor();
+    osc.connect(comp);
+    comp.connect(ctx.destination);
+    osc.start(0);
+    const buf = await ctx.startRendering();
+    const data = buf.getChannelData(0);
+    let sum = 0;
+    for (let i = 4500; i < 5000; i++) sum += Math.abs(data[i]);
+    const again = buf.getChannelData(0)[4600] === data[4600];  // stable reads
+    return sum + " " + (await sha(data.slice().buffer)) + (again ? "" : " UNSTABLE");
+  });
+  await run("rects", () => {
+    const box = document.getElementById("box");
+    const parts = [box, ...box.children].map(e => {
+      const r = e.getBoundingClientRect();
+      return [r.x, r.y, r.width, r.height].join(",");
+    });
+    const range = document.createRange();
+    range.selectNodeContents(box);
+    parts.push([...range.getClientRects()].map(r => r.width).join(","));
+    return sha(parts.join(";"));
+  });
+  return out;
+}
+
+function ask(target, send) {
+  return new Promise((resolve, reject) => {
+    setTimeout(() => reject("timeout"), 20000);
+    send(resolve);
+  });
+}
+
+(async () => {
+  const result = { window: { ...(await probe()), ...(await windowOnly()) } };
+  const safe = async (key, fn) => {
+    try { result[key] = await fn(); } catch (e) { result[key] = { error: String(e) }; }
+  };
+  await safe("dedicated", () => ask(null, done => {
+    const w = new Worker("worker.js");
+    w.onmessage = e => done(e.data);
+    w.postMessage("go");
+  }));
+  await safe("shared", () => ask(null, done => {
+    const w = new SharedWorker("worker.js?shared");
+    w.port.onmessage = e => done(e.data);
+    w.port.start();
+  }));
+  await safe("service", async () => {
+    await navigator.serviceWorker.register("worker.js?service");
+    const reg = await navigator.serviceWorker.ready;
+    return ask(null, done => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = e => done(e.data);
+      reg.active.postMessage("go", [ch.port2]);
+    });
+  });
+  await fetch("/result", { method: "POST", body: JSON.stringify(result) });
+  document.title = "done";
+})();
+</script>

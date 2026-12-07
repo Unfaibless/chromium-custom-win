@@ -1,0 +1,178 @@
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index 833293873f..0cc7ce6d90 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -29,6 +29,7 @@
+ #include "components/version_info/version_info.h"
+ #include "net/http/http_util.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -162,6 +163,9 @@ const blink::UserAgentBrandList GetUserAgentBrandList(
+ #if !BUILDFLAG(CHROMIUM_BRANDING)
+   brand = version_info::GetProductName();
+ #endif
++  if (std::string fp_brand = blink::fingerprint::Brand(); !fp_brand.empty()) {
++    brand = std::move(fp_brand);
++  }
+ 
+   std::string brand_version =
+       output_version_type == blink::UserAgentBrandVersionType::kFullVersion
+@@ -276,6 +280,16 @@ std::string GetUserAgentPlatform() {
+ }
+ 
+ std::string GetUnifiedPlatform() {
++  switch (blink::fingerprint::GetPlatform()) {
++    case blink::fingerprint::Platform::kWindows:
++      return "Windows NT 10.0; Win64; x64";
++    case blink::fingerprint::Platform::kMacOS:
++      return "Macintosh; Intel Mac OS X 10_15_7";
++    case blink::fingerprint::Platform::kLinux:
++      return "X11; Linux x86_64";
++    case blink::fingerprint::Platform::kNative:
++      break;
++  }
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
+   // This constant is only used on Android (desktop) and Linux.
+   constexpr char kUnifiedPlatformChromeOSX64[] = "X11; CrOS x86_64 14541.0.0";
+@@ -570,6 +584,23 @@ bool GetMobileBitForUAMetadata() {
+ }
+ 
+ std::string GetPlatformVersion() {
++  // A faked OS reports a common version of it; the real OS its own.
++  switch (blink::fingerprint::GetPlatform()) {
++#if !BUILDFLAG(IS_WIN)
++    case blink::fingerprint::Platform::kWindows:
++      return "19.0.0";
++#endif
++#if !BUILDFLAG(IS_MAC)
++    case blink::fingerprint::Platform::kMacOS:
++      return "15.5.0";
++#endif
++#if !BUILDFLAG(IS_LINUX)
++    case blink::fingerprint::Platform::kLinux:
++      return std::string();
++#endif
++    default:
++      break;
++  }
+ #if BUILDFLAG(IS_ANDROID)
+   // For Android XR or desktop form factors, report a non-empty platform
+   // version when kAndroidDesktopUAPlatform is enabled to follow the spec:
+@@ -601,6 +632,16 @@ std::string GetPlatformVersion() {
+ }
+ 
+ std::string GetPlatformForUAMetadata() {
++  switch (blink::fingerprint::GetPlatform()) {
++    case blink::fingerprint::Platform::kWindows:
++      return "Windows";
++    case blink::fingerprint::Platform::kMacOS:
++      return "macOS";
++    case blink::fingerprint::Platform::kLinux:
++      return "Linux";
++    case blink::fingerprint::Platform::kNative:
++      break;
++  }
+ #if BUILDFLAG(IS_ANDROID)
+   if (base::android::device_info::is_desktop() ||
+       base::android::device_info::is_xr()) {
+@@ -648,7 +689,11 @@ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
+   // Notes: Sending low entropy hints with empty values may cause requests being
+   // blocked by web application firewall software, etc.
+   std::optional<std::string> custom_ua = GetUserAgentFromCommandLine();
+-  if (custom_ua.has_value()) {
++  // A fingerprint profile keeps full client hints with its own user agent:
++  // missing high-entropy hints would give the override away.
++  if (custom_ua.has_value() &&
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          blink::fingerprint::kFingerprint)) {
+     return base::FeatureList::IsEnabled(blink::features::kUACHOverrideBlank)
+                ? blink::UserAgentMetadata()
+                : metadata;
+@@ -668,6 +713,12 @@ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
+   metadata.bitness = GetCpuBitness();
+   metadata.wow64 = IsWoW64();
+   metadata.platform_version = GetPlatformVersion();
++  if (blink::fingerprint::GetPlatform() != blink::fingerprint::Platform::kNative) {
++    metadata.architecture =
++        blink::fingerprint::GetPlatform() == blink::fingerprint::Platform::kMacOS ? "arm" : "x86";
++    metadata.bitness = "64";
++    metadata.wow64 = false;
++  }
+   return metadata;
+ }
+ 
+diff --git a/third_party/blink/common/device_memory/approximated_device_memory.cc b/third_party/blink/common/device_memory/approximated_device_memory.cc
+index 7fd53ebba0..02df1f944f 100644
+--- a/third_party/blink/common/device_memory/approximated_device_memory.cc
++++ b/third_party/blink/common/device_memory/approximated_device_memory.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/public/common/device_memory/approximated_device_memory.h"
+ 
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
++
+ #include "base/byte_size.h"
+ #include "base/check_op.h"
+ #include "base/feature_list.h"
+@@ -22,6 +24,10 @@ void ApproximatedDeviceMemory::Initialize() {
+     return;
+   DCHECK_EQ(0, physical_memory_mb_);
+   physical_memory_mb_ = ::base::SysInfo::AmountOfTotalPhysicalMemory().InMiB();
++  // Same value in the browser (Sec-CH-Device-Memory) and in renderers.
++  if (std::optional<int> gb = fingerprint::MemoryGb()) {
++    physical_memory_mb_ = static_cast<int64_t>(*gb) * 1024;
++  }
+   CalculateAndSetApproximatedDeviceMemory();
+ }
+ 
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index 83f427c5ec..7059e64b2f 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -7,6 +7,7 @@
+ #include "base/feature_list.h"
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+ #include "third_party/blink/renderer/core/probe/core_probes.h"
+@@ -32,6 +33,16 @@ constexpr char kLinuxX86_64[] = "Linux x86_64";
+ #endif
+ 
+ String GetReducedNavigatorPlatform() {
++  switch (fingerprint::GetPlatform()) {
++    case fingerprint::Platform::kWindows:
++      return "Win32";
++    case fingerprint::Platform::kMacOS:
++      return "MacIntel";
++    case fingerprint::Platform::kLinux:
++      return "Linux x86_64";
++    case fingerprint::Platform::kNative:
++      break;
++  }
+ #if BUILDFLAG(IS_ANDROID)
+   if (base::android::device_info::is_desktop() ||
+       base::android::device_info::is_xr()) {
+diff --git a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+index f5c0db2d1b..16f3490aa5 100644
+--- a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
++++ b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+@@ -5,10 +5,14 @@
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+ 
+ #include "base/system/sys_info.h"
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
+ 
+ namespace blink {
+ 
+ unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {
++  if (std::optional<unsigned> cores = fingerprint::HardwareConcurrency()) {
++    return *cores;
++  }
+   return static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
+ }
+ 

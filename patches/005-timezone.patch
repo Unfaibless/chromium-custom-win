@@ -1,0 +1,115 @@
+diff --git a/base/i18n/icu_util.cc b/base/i18n/icu_util.cc
+index ebcbcaade9..c987befb12 100644
+--- a/base/i18n/icu_util.cc
++++ b/base/i18n/icu_util.cc
+@@ -17,6 +17,7 @@
+ #include <memory>
+ #include <string>
+ 
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
+ #include "base/debug/alias.h"
+@@ -41,7 +42,9 @@
+ #include "third_party/icu/source/common/unicode/putil.h"
+ #include "third_party/icu/source/common/unicode/uclean.h"
+ #include "third_party/icu/source/common/unicode/udata.h"
++#include "third_party/icu/source/common/unicode/unistr.h"
+ #include "third_party/icu/source/common/unicode/utrace.h"
++#include "third_party/icu/source/i18n/unicode/timezone.h"
+ 
+ #if BUILDFLAG(IS_ANDROID)
+ #include "base/android/apk_assets.h"
+@@ -324,6 +327,23 @@ bool InitializeICUFromDataFile() {
+ // On some platforms, the time zone must be explicitly initialized zone rather
+ // than relying on ICU's internal initialization.
+ void InitializeIcuTimeZone() {
++  // --timezone=<IANA id> (per-profile fingerprint, see
++  // blink::fingerprint::kTimezone): set in every process before any script
++  // runs, so Intl and Date agree in windows and all workers. An unknown id
++  // keeps the host time zone.
++  if (CommandLine::InitializedForCurrentProcess()) {
++    std::string zone_id =
++        CommandLine::ForCurrentProcess()->GetSwitchValueASCII("timezone");
++    if (!zone_id.empty()) {
++      std::unique_ptr<icu::TimeZone> zone(icu::TimeZone::createTimeZone(
++          icu::UnicodeString::fromUTF8(zone_id)));
++      if (zone && *zone != icu::TimeZone::getUnknown()) {
++        icu::TimeZone::adoptDefault(zone.release());
++        return;
++      }
++      LOG(WARNING) << "Ignored unknown --timezone=" << zone_id;
++    }
++  }
+ #if BUILDFLAG(IS_FUCHSIA)
+   // The platform-specific mechanisms used by ICU's detectHostTimeZone() to
+   // determine the default time zone will not work on Fuchsia. Therefore,
+diff --git a/services/device/time_zone_monitor/time_zone_monitor.cc b/services/device/time_zone_monitor/time_zone_monitor.cc
+index 5851ef75ab..2110b26bb5 100644
+--- a/services/device/time_zone_monitor/time_zone_monitor.cc
++++ b/services/device/time_zone_monitor/time_zone_monitor.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "services/device/time_zone_monitor/time_zone_monitor.h"
+ 
++#include "base/command_line.h"
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/trace_event/trace_event.h"
+@@ -39,6 +40,11 @@ void TimeZoneMonitor::UpdateIcuAndNotifyClients(
+   DCHECK(thread_checker_.CalledOnValidThread());
+   TRACE_EVENT0("device", "TimeZoneMonitor::UpdateIcuAndNotifyClients");
+ 
++  // --timezone fixes the zone for the profile: host changes do not apply.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("timezone")) {
++    return;
++  }
++
+   // Do not notify clients if the timezone didn't change.
+   if (*timezone_ == *new_zone) {
+     return;
+diff --git a/third_party/blink/public/common/fingerprint/fingerprint.h b/third_party/blink/public/common/fingerprint/fingerprint.h
+index 10061f94ac..7a4954c263 100644
+--- a/third_party/blink/public/common/fingerprint/fingerprint.h
++++ b/third_party/blink/public/common/fingerprint/fingerprint.h
+@@ -34,11 +34,14 @@ inline constexpr char kHardwareConcurrency[] =
+     "fingerprint-hardware-concurrency";
+ // --disable-spoofing=font,audio,canvas,clientrects,gpu: kinds left real.
+ inline constexpr char kDisableSpoofing[] = "disable-spoofing";
++// --timezone=<IANA id>, e.g. Europe/Brussels. Applied to ICU in every
++// process by base/i18n/icu_util.cc, which spells the name itself.
++inline constexpr char kTimezone[] = "timezone";
+ 
+ // Switches the browser forwards to renderer processes.
+ inline constexpr const char* kRendererSwitches[] = {
+     kFingerprint,          kPlatform, kBrand, kMemory, kHardwareConcurrency,
+-    kDisableSpoofing,
++    kDisableSpoofing,      kTimezone,
+ };
+ 
+ enum class Kind { kFont, kAudio, kCanvas, kClientRects, kGpu };
+diff --git a/third_party/blink/renderer/core/timezone/timezone_controller.cc b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+index 270c78bfd0..e56d0c365e 100644
+--- a/third_party/blink/renderer/core/timezone/timezone_controller.cc
++++ b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+@@ -8,6 +8,7 @@
+ #include "base/feature_list.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "mojo/public/cpp/bindings/remote.h"
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/switches.h"
+ #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
+@@ -251,6 +252,12 @@ bool TimeZoneController::SetIcuTimeZoneAndNotifyV8(const String& timezone_id) {
+ void TimeZoneController::OnTimeZoneChange(const String& timezone_id) {
+   DCHECK(IsMainThread());
+ 
++  // --timezone fixes the zone for the profile: host changes do not apply.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          fingerprint::kTimezone)) {
++    return;
++  }
++
+   base::AutoLock locker(instance().lock_);
+ 
+   // Remember requested timezone id so we can set it when timezone

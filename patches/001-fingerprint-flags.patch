@@ -1,0 +1,532 @@
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index 03bdfa57e2..72c00c644f 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -206,6 +206,7 @@
+ #include "storage/browser/quota/quota_manager.h"
+ #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
+ #include "third_party/blink/public/common/page/launching_process_state.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
+ #include "third_party/blink/public/common/switches.h"
+@@ -4121,6 +4122,11 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+   };
+   renderer_cmd->CopySwitchesFrom(browser_cmd, kSwitchNames);
+ 
++  // Per-profile fingerprint: workers live in renderers, so every context
++  // reads the same values.
++  renderer_cmd->CopySwitchesFrom(browser_cmd,
++                                 blink::fingerprint::kRendererSwitches);
++
+   // Propagate WebNN switches needed by backends that run in the renderer.
+   renderer_cmd->CopySwitchesFrom(
+       browser_cmd, switches::GetWebNNSwitchesForRendererProcess());
+diff --git a/third_party/blink/common/BUILD.gn b/third_party/blink/common/BUILD.gn
+index debd85e087..2624a94c51 100644
+--- a/third_party/blink/common/BUILD.gn
++++ b/third_party/blink/common/BUILD.gn
+@@ -154,6 +154,7 @@ source_set("common") {
+     "dom_storage/session_storage_namespace_id.cc",
+     "features.cc",
+     "fenced_frame/fenced_frame_utils.cc",
++    "fingerprint/fingerprint.cc",
+     "fenced_frame/redacted_fenced_frame_config.cc",
+     "fenced_frame/redacted_fenced_frame_config_mojom_traits.cc",
+     "fetch/fetch_api_request_body_mojom_traits.cc",
+diff --git a/third_party/blink/common/fingerprint/fingerprint.cc b/third_party/blink/common/fingerprint/fingerprint.cc
+new file mode 100644
+index 0000000000..db1141ebfd
+--- /dev/null
++++ b/third_party/blink/common/fingerprint/fingerprint.cc
+@@ -0,0 +1,372 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
++
++#include <array>
++#include <bit>
++#include <cmath>
++#include <iterator>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "build/build_config.h"
++
++namespace blink::fingerprint {
++
++namespace {
++
++// Separate noise streams, so that kinds never share values.
++enum Domain : uint64_t {
++  kDomainGpu = 0x6770753a,
++  kDomainCanvas = 0x63616e76,
++  kDomainRects = 0x72656374,
++  kDomainAudio = 0x61756469,
++};
++
++struct Config {
++  bool has_seed = false;
++  uint64_t seed = 0;
++  std::array<bool, 5> disabled = {};  // indexed by Kind
++  std::optional<unsigned> cores;
++  std::optional<int> memory_gb;
++  Platform platform = Platform::kNative;
++  std::string brand;
++};
++
++Config MakeConfig() {
++  Config config;
++  if (!base::CommandLine::InitializedForCurrentProcess()) {
++    return config;
++  }
++  const base::CommandLine& cl = *base::CommandLine::ForCurrentProcess();
++
++  if (cl.HasSwitch(kFingerprint)) {
++    std::string seed = cl.GetSwitchValueASCII(kFingerprint);
++    config.has_seed = true;
++    if (!base::StringToUint64(seed, &config.seed)) {
++      // Any string works as a seed: FNV-1a.
++      config.seed = 14695981039346656037ull;
++      for (char c : seed) {
++        config.seed = (config.seed ^ static_cast<uint8_t>(c)) * 1099511628211ull;
++      }
++    }
++  }
++
++  static constexpr std::pair<std::string_view, Kind> kKinds[] = {
++      {"font", Kind::kFont},
++      {"audio", Kind::kAudio},
++      {"canvas", Kind::kCanvas},
++      {"clientrects", Kind::kClientRects},
++      {"gpu", Kind::kGpu},
++  };
++  for (std::string_view name : base::SplitStringPiece(
++           cl.GetSwitchValueASCII(kDisableSpoofing), ",",
++           base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    for (const auto& [kind_name, kind] : kKinds) {
++      if (base::EqualsCaseInsensitiveASCII(name, kind_name)) {
++        config.disabled[static_cast<int>(kind)] = true;
++      }
++    }
++  }
++
++  unsigned cores = 0;
++  if (base::StringToUint(cl.GetSwitchValueASCII(kHardwareConcurrency),
++                         &cores) &&
++      cores > 0) {
++    config.cores = cores;
++  }
++  int memory = 0;
++  if (base::StringToInt(cl.GetSwitchValueASCII(kMemory), &memory) &&
++      memory > 0) {
++    config.memory_gb = memory;
++  }
++
++  std::string platform =
++      base::ToLowerASCII(cl.GetSwitchValueASCII(kPlatform));
++  if (platform == "windows") {
++    config.platform = Platform::kWindows;
++  } else if (platform == "macos") {
++    config.platform = Platform::kMacOS;
++  } else if (platform == "linux") {
++    config.platform = Platform::kLinux;
++  }
++
++  std::string brand = cl.GetSwitchValueASCII(kBrand);
++  if (base::EqualsCaseInsensitiveASCII(brand, "chrome")) {
++    config.brand = "Google Chrome";
++  } else if (base::EqualsCaseInsensitiveASCII(brand, "edge")) {
++    config.brand = "Microsoft Edge";
++  } else if (!base::EqualsCaseInsensitiveASCII(brand, "chromium")) {
++    config.brand = brand;  // Opera, Brave, ... as given
++  }
++  return config;
++}
++
++const Config& Get() {
++  static const base::NoDestructor<Config> config(MakeConfig());
++  return *config;
++}
++
++// SplitMix64 finalizer.
++uint64_t Mix(uint64_t x) {
++  x += 0x9e3779b97f4a7c15ull;
++  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
++  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
++  return x ^ (x >> 31);
++}
++
++uint64_t Hash(Domain domain, uint64_t value) {
++  return Mix(Mix(Get().seed ^ domain) ^ value);
++}
++
++#define FP_NVIDIA(model, id, arch)                       \
++  {"nvidia", arch, "NVIDIA GeForce " model,              \
++   "ANGLE (NVIDIA, NVIDIA GeForce " model " (" id        \
++   ") Direct3D11 vs_5_0 ps_5_0, D3D11)", nullptr}
++#define FP_AMD(model, id, arch)              \
++  {"amd", arch, "AMD Radeon " model,         \
++   "ANGLE (AMD, AMD Radeon " model " (" id   \
++   ") Direct3D11 vs_5_0 ps_5_0, D3D11)", nullptr}
++#define FP_INTEL(model, id, arch)            \
++  {"intel", arch, "Intel(R) " model,         \
++   "ANGLE (Intel, Intel(R) " model " (" id   \
++   ") Direct3D11 vs_5_0 ps_5_0, D3D11)", nullptr}
++
++// Common Windows desktop GPUs; device ids checked against pci.ids.
++constexpr auto kGpus = std::to_array<GpuProfile>({
++    FP_NVIDIA("GTX 1050 Ti", "0x00001C82", "pascal"),
++    FP_NVIDIA("GTX 1060 6GB", "0x00001C03", "pascal"),
++    FP_NVIDIA("GTX 1070", "0x00001B81", "pascal"),
++    FP_NVIDIA("GTX 1650", "0x00001F82", "turing"),
++    FP_NVIDIA("GTX 1660 SUPER", "0x000021C4", "turing"),
++    FP_NVIDIA("RTX 2060", "0x00001F08", "turing"),
++    FP_NVIDIA("RTX 2070 SUPER", "0x00001E84", "turing"),
++    FP_NVIDIA("RTX 3050", "0x00002507", "ampere"),
++    FP_NVIDIA("RTX 3060", "0x00002504", "ampere"),
++    FP_NVIDIA("RTX 3060 Ti", "0x00002489", "ampere"),
++    FP_NVIDIA("RTX 3070", "0x00002484", "ampere"),
++    FP_NVIDIA("RTX 3080", "0x00002206", "ampere"),
++    FP_NVIDIA("RTX 4060", "0x00002882", "lovelace"),
++    FP_NVIDIA("RTX 4060 Ti", "0x00002803", "lovelace"),
++    FP_NVIDIA("RTX 4070", "0x00002786", "lovelace"),
++    FP_NVIDIA("RTX 4070 SUPER", "0x00002783", "lovelace"),
++    FP_NVIDIA("RTX 4080", "0x00002704", "lovelace"),
++    FP_NVIDIA("RTX 5060 Ti", "0x00002D04", "blackwell"),
++    FP_NVIDIA("RTX 5070", "0x00002F04", "blackwell"),
++    FP_NVIDIA("RTX 5080", "0x00002C02", "blackwell"),
++    FP_AMD("RX 5500 XT", "0x00007340", "rdna-1"),
++    FP_AMD("RX 5700 XT", "0x0000731F", "rdna-1"),
++    FP_AMD("RX 6600", "0x000073FF", "rdna-2"),
++    FP_AMD("RX 6700 XT", "0x000073DF", "rdna-2"),
++    FP_AMD("RX 6800", "0x000073BF", "rdna-2"),
++    FP_AMD("RX 7600", "0x00007480", "rdna-3"),
++    FP_AMD("RX 7800 XT", "0x0000747E", "rdna-3"),
++    FP_AMD("RX 7900 XTX", "0x0000744C", "rdna-3"),
++    FP_INTEL("HD Graphics 520", "0x00001916", "gen-9"),
++    FP_INTEL("UHD Graphics 620", "0x00005917", "gen-9"),
++    FP_INTEL("UHD Graphics 630", "0x00003E92", "gen-9"),
++    FP_INTEL("Iris(R) Xe Graphics", "0x00009A49", "gen-12lp"),
++    FP_INTEL("UHD Graphics 730", "0x00004692", "gen-12lp"),
++    FP_INTEL("UHD Graphics 770", "0x00004680", "gen-12lp"),
++    FP_INTEL("Arc(TM) A380 Graphics", "0x000056A5", "gen-12hp"),
++    FP_INTEL("Arc(TM) A750 Graphics", "0x000056A1", "gen-12hp"),
++    FP_INTEL("Arc(TM) A770 Graphics", "0x000056A0", "gen-12hp"),
++});
++
++// Apple Silicon as Chrome on macOS reports it (ANGLE Metal, Dawn "metal-3").
++#define FP_APPLE(model)                                  {"apple", "metal-3", "Apple " model,                    "ANGLE (Apple, ANGLE Metal Renderer: Apple " model     ", Unspecified Version)",                              "Google Inc. (Apple)"}
++constexpr auto kAppleGpus = std::to_array<GpuProfile>({
++    FP_APPLE("M1"),
++    FP_APPLE("M1 Pro"),
++    FP_APPLE("M2"),
++    FP_APPLE("M2 Pro"),
++    FP_APPLE("M3"),
++    FP_APPLE("M3 Pro"),
++    FP_APPLE("M4"),
++});
++#undef FP_APPLE
++
++#undef FP_NVIDIA
++#undef FP_AMD
++#undef FP_INTEL
++
++// 4-digit model number right after `prefix` ("rtx 4060" -> 4060), or -1.
++int ModelNumber(const std::string& n, std::string_view prefix) {
++  size_t p = n.find(prefix);
++  if (p == std::string::npos) {
++    return -1;
++  }
++  p += prefix.size();
++  int value = 0;
++  int digits = 0;
++  while (p < n.size() && base::IsAsciiDigit(n[p])) {
++    value = value * 10 + (n[p++] - '0');
++    ++digits;
++  }
++  return digits == 4 ? value : -1;
++}
++
++// (vendor, architecture) of a GPU name, or {nullptr, nullptr} if unknown.
++std::pair<const char*, const char*> Family(const std::string& n) {
++  auto has = [&n](std::string_view s) {
++    return n.find(s) != std::string::npos;
++  };
++  if (has("nvidia") || has("geforce")) {
++    int rtx = ModelNumber(n, "rtx ") / 1000;
++    int gtx = ModelNumber(n, "gtx ") / 100;
++    if (rtx == 5) return {"nvidia", "blackwell"};
++    if (rtx == 4) return {"nvidia", "lovelace"};
++    if (rtx == 3) return {"nvidia", "ampere"};
++    if (rtx == 2 || gtx == 16) return {"nvidia", "turing"};
++    if (gtx == 10) return {"nvidia", "pascal"};
++  } else if (has("amd") || has("radeon")) {
++    int rx = ModelNumber(n, "rx ") / 1000;
++    if (rx == 7) return {"amd", "rdna-3"};
++    if (rx == 6) return {"amd", "rdna-2"};
++    if (rx == 5) return {"amd", "rdna-1"};
++  } else if (has("intel")) {
++    if (has("arc(tm) a") || has("arc a")) return {"intel", "gen-12hp"};
++    if (has("uhd graphics 6") || has("hd graphics 5") ||
++        has("hd graphics 6")) {
++      return {"intel", "gen-9"};
++    }
++    if (has("iris(r) xe") || has("uhd graphics 7")) {
++      return {"intel", "gen-12lp"};
++    }
++  }
++  return {nullptr, nullptr};
++}
++
++}  // namespace
++
++bool Enabled(Kind kind) {
++  const Config& config = Get();
++  return config.has_seed && !config.disabled[static_cast<int>(kind)];
++}
++
++std::optional<unsigned> HardwareConcurrency() {
++  return Get().cores;
++}
++
++std::optional<int> MemoryGb() {
++  return Get().memory_gb;
++}
++
++Platform GetPlatform() {
++  return Get().platform;
++}
++
++std::string Brand() {
++  return Get().brand;
++}
++
++const GpuProfile* GpuFor(std::string_view real_name) {
++  if (!Enabled(Kind::kGpu)) {
++    return nullptr;
++  }
++  Platform platform = GetPlatform();
++#if !BUILDFLAG(IS_MAC)
++  if (platform == Platform::kMacOS) {
++    return &kAppleGpus[Hash(kDomainGpu, 0) % kAppleGpus.size()];
++  }
++#endif
++#if BUILDFLAG(IS_WIN)
++  bool windows = platform != Platform::kMacOS && platform != Platform::kLinux;
++#else
++  bool windows = platform == Platform::kWindows;
++#endif
++  if (!windows) {
++    return nullptr;
++  }
++  std::string real = base::ToLowerASCII(real_name);
++  // A WebGL renderer string must come from ANGLE's D3D11 backend, the only
++  // format the table reproduces; a WebGPU description has no backend.
++  if (real.starts_with("angle (") && real.find("direct3d11") == std::string::npos) {
++    return nullptr;
++  }
++  auto [vendor, arch] = Family(real);
++  if (!vendor) {
++    return nullptr;
++  }
++  std::array<const GpuProfile*, kGpus.size()> candidates;
++  size_t count = 0;
++  for (const GpuProfile& gpu : kGpus) {
++    if (std::string_view(gpu.vendor) == vendor &&
++        std::string_view(gpu.architecture) == arch &&
++        real.find(base::ToLowerASCII(gpu.name)) == std::string::npos) {
++      candidates[count++] = &gpu;
++    }
++  }
++  if (!count) {
++    return nullptr;
++  }
++  return candidates[Hash(kDomainGpu, 0) % count];
++}
++
++void PerturbPixels(base::span<uint8_t> pixels,
++                   int width,
++                   int height,
++                   size_t row_bytes,
++                   int origin_x,
++                   int origin_y,
++                   int y_step) {
++  if (!Enabled(Kind::kCanvas) || width <= 0 || height <= 0) {
++    return;
++  }
++  for (int r = 0; r < height; ++r) {
++    size_t row = static_cast<size_t>(r) * row_bytes;
++    if (row + static_cast<size_t>(width) * 4 > pixels.size()) {
++      return;
++    }
++    uint64_t y = static_cast<uint32_t>(origin_y + r * y_step);
++    for (int x = 0; x < width; ++x) {
++      base::span<uint8_t> px = pixels.subspan(row + static_cast<size_t>(x) * 4, 4u);
++      if (px[3] == 0) {
++        continue;  // blank stays blank
++      }
++      uint64_t h = Hash(
++          kDomainCanvas,
++          (static_cast<uint64_t>(static_cast<uint32_t>(origin_x + x)) << 32) |
++              y);
++      if (h & 0xf) {
++        continue;
++      }
++      uint8_t& channel = px[(h >> 4) % 3];
++      channel = static_cast<uint8_t>((channel & 0xfe) | ((h >> 8) & 1));
++    }
++  }
++}
++
++double PerturbGeometry(double value, Kind kind) {
++  if (value == 0 || !std::isfinite(value) || !Enabled(kind)) {
++    return value;
++  }
++  uint64_t h = Hash(kDomainRects, std::bit_cast<uint64_t>(value));
++  if (h & 1) {
++    return value;
++  }
++  return value + ((h & 2) ? 1.0 : -1.0) / 64.0;
++}
++
++void PerturbAudio(base::span<float> samples, uint32_t channel) {
++  if (!Enabled(Kind::kAudio)) {
++    return;
++  }
++  for (size_t i = 0; i < samples.size(); ++i) {
++    float& s = samples[i];
++    if (s == 0 || !std::isfinite(s)) {
++      continue;  // silence stays silent
++    }
++    uint64_t h = Hash(kDomainAudio, (static_cast<uint64_t>(channel) << 40) ^ i);
++    double u = static_cast<double>(h >> 11) / 9007199254740992.0 - 0.5;
++    s = static_cast<float>(s * (1.0 + u * 1e-6));
++  }
++}
++
++}  // namespace blink::fingerprint
+diff --git a/third_party/blink/public/common/BUILD.gn b/third_party/blink/public/common/BUILD.gn
+index 5fa29cbf5c..49f00ef718 100644
+--- a/third_party/blink/public/common/BUILD.gn
++++ b/third_party/blink/public/common/BUILD.gn
+@@ -148,6 +148,7 @@ source_set("headers") {
+     "fenced_frame/fenced_frame_utils.h",
+     "fenced_frame/redacted_fenced_frame_config.h",
+     "fenced_frame/redacted_fenced_frame_config_mojom_traits.h",
++    "fingerprint/fingerprint.h",
+     "fetch/fetch_api_request_headers_map.h",
+     "fetch/fetch_api_request_headers_mojom_traits.h",
+     "fingerprinting_protection/noise_token.h",
+diff --git a/third_party/blink/public/common/fingerprint/fingerprint.h b/third_party/blink/public/common/fingerprint/fingerprint.h
+new file mode 100644
+index 0000000000..10061f94ac
+--- /dev/null
++++ b/third_party/blink/public/common/fingerprint/fingerprint.h
+@@ -0,0 +1,100 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_FINGERPRINT_FINGERPRINT_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_FINGERPRINT_FINGERPRINT_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include "base/containers/span.h"
++#include "third_party/blink/public/common/common_export.h"
++
++// Per-profile fingerprint, driven by command-line switches. Everything is
++// read from the process command line, so the browser and every renderer
++// (windows, dedicated/shared/service workers) see the same values.
++// Without --fingerprint, no noise is added; the other switches still apply.
++namespace blink::fingerprint {
++
++// --fingerprint=<seed>: seed of all deterministic noise.
++inline constexpr char kFingerprint[] = "fingerprint";
++// --fingerprint-platform=windows|macos|linux
++inline constexpr char kPlatform[] = "fingerprint-platform";
++// --fingerprint-brand=Chrome|Edge|Opera|<name>
++inline constexpr char kBrand[] = "fingerprint-brand";
++// --fingerprint-memory=<GB>: navigator.deviceMemory and Sec-CH-Device-Memory.
++inline constexpr char kMemory[] = "fingerprint-memory";
++// --fingerprint-hardware-concurrency=<n>
++inline constexpr char kHardwareConcurrency[] =
++    "fingerprint-hardware-concurrency";
++// --disable-spoofing=font,audio,canvas,clientrects,gpu: kinds left real.
++inline constexpr char kDisableSpoofing[] = "disable-spoofing";
++
++// Switches the browser forwards to renderer processes.
++inline constexpr const char* kRendererSwitches[] = {
++    kFingerprint,          kPlatform, kBrand, kMemory, kHardwareConcurrency,
++    kDisableSpoofing,
++};
++
++enum class Kind { kFont, kAudio, kCanvas, kClientRects, kGpu };
++enum class Platform { kNative, kWindows, kMacOS, kLinux };
++
++// True when --fingerprint is set and `kind` is not in --disable-spoofing.
++BLINK_COMMON_EXPORT bool Enabled(Kind kind);
++
++BLINK_COMMON_EXPORT std::optional<unsigned> HardwareConcurrency();
++BLINK_COMMON_EXPORT std::optional<int> MemoryGb();
++BLINK_COMMON_EXPORT Platform GetPlatform();
++// Brand name for UA client hints ("Google Chrome", "Microsoft Edge", ...),
++// empty when --fingerprint-brand is not set.
++BLINK_COMMON_EXPORT std::string Brand();
++
++struct GpuProfile {
++  const char* vendor;        // WebGPU vendor: "nvidia", "amd", "intel", "apple"
++  const char* architecture;  // WebGPU architecture, e.g. "ampere"
++  const char* name;          // e.g. "NVIDIA GeForce RTX 3060"
++  const char* angle;         // full UNMASKED_RENDERER_WEBGL string
++  const char* gl_vendor;     // UNMASKED_VENDOR_WEBGL, nullptr = keep real
++};
++
++// Fake GPU for this profile, or nullptr to report the real one (GPU
++// spoofing off, or nothing coherent to offer).
++// - Windows profile: same vendor and generation as `real_name` (a WebGL
++//   renderer string or a WebGPU device description), never the real model;
++//   nullptr if the real GPU is not a known D3D11 desktop GPU or no other
++//   card of its generation exists.
++// - macOS profile on another OS: an Apple Silicon GPU (UA-CH says "arm").
++// - Linux profile: nullptr.
++BLINK_COMMON_EXPORT const GpuProfile* GpuFor(std::string_view real_name);
++
++// Canvas: sets the low bit of one colour channel on about 1/16 of the
++// non-transparent pixels, chosen by the seed and the pixel's position in the
++// canvas. Idempotent, so getImageData/putImageData round trips stay stable.
++// `pixels` holds 4-byte pixels with alpha last (RGBA or BGRA), rows of
++// `row_bytes`; row r maps to canvas row origin_y + r * y_step.
++BLINK_COMMON_EXPORT void PerturbPixels(base::span<uint8_t> pixels,
++                                       int width,
++                                       int height,
++                                       size_t row_bytes,
++                                       int origin_x,
++                                       int origin_y,
++                                       int y_step = 1);
++
++// Client rects (kClientRects) and text metrics (kFont): about half of the
++// non-zero values move by 1/64 px, chosen by the seed and the value itself
++// (same input, same output).
++BLINK_COMMON_EXPORT double PerturbGeometry(double value,
++                                           Kind kind = Kind::kClientRects);
++
++// Audio: multiplies non-zero samples by 1 +/- 5e-7, by seed, channel, index.
++BLINK_COMMON_EXPORT void PerturbAudio(base::span<float> samples,
++                                      uint32_t channel);
++
++}  // namespace blink::fingerprint
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_FINGERPRINT_FINGERPRINT_H_

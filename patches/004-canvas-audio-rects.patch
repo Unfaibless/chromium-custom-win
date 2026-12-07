@@ -1,0 +1,360 @@
+diff --git a/third_party/blink/renderer/core/dom/element.cc b/third_party/blink/renderer/core/dom/element.cc
+index 04d1cb1356..b804999414 100644
+--- a/third_party/blink/renderer/core/dom/element.cc
++++ b/third_party/blink/renderer/core/dom/element.cc
+@@ -26,6 +26,8 @@
+ 
+ #include "third_party/blink/renderer/core/dom/element.h"
+ 
++#include "third_party/blink/renderer/core/html/fingerprint_core.h"
++
+ #include <algorithm>
+ #include <bitset>
+ #include <limits>
+@@ -3491,6 +3493,7 @@ DOMRectList* Element::getClientRects() {
+   for (auto& rect : rects) {
+     GetDocument().AdjustRectForScrollAndAbsoluteZoom(rect,
+                                                      *element_layout_object);
++    rect = FingerprintRect(rect);
+   }
+   return MakeGarbageCollected<DOMRectList>(rects);
+ }
+@@ -3588,7 +3591,11 @@ DOMRect* Element::GetBoundingClientRectForBinding() {
+   // TODO(crbug.com/1499981): This should be removed once synchronized scrolling
+   // impact is understood.
+   SyncScrollAttemptHeuristic::DidAccessScrollOffset();
+-  return GetBoundingClientRect();
++  // Noise for scripts only: Blink's own callers keep the real geometry.
++  GetDocument().UpdateStyleAndLayoutForNode(this,
++                                            DocumentUpdateReason::kJavaScript);
++  return DOMRect::FromRectF(
++      FingerprintRect(GetBoundingClientRectNoLifecycleUpdate()));
+ }
+ 
+ ContainerQueryList* Element::matchContainer(const String& query,
+diff --git a/third_party/blink/renderer/core/dom/range.cc b/third_party/blink/renderer/core/dom/range.cc
+index 4b6baabc2a..004d287a6b 100644
+--- a/third_party/blink/renderer/core/dom/range.cc
++++ b/third_party/blink/renderer/core/dom/range.cc
+@@ -25,6 +25,8 @@
+ 
+ #include "third_party/blink/renderer/core/dom/range.h"
+ 
++#include "third_party/blink/renderer/core/html/fingerprint_core.h"
++
+ #include "base/check.h"
+ #include "third_party/blink/renderer/core/display_lock/display_lock_document_state.h"
+ #include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
+@@ -1668,14 +1670,19 @@ DOMRectList* Range::getClientRects() const {
+   Vector<gfx::QuadF> quads;
+   GetBorderAndTextQuads(quads);
+ 
+-  return MakeGarbageCollected<DOMRectList>(quads);
++  Vector<gfx::RectF> rects;
++  rects.ReserveInitialCapacity(quads.size());
++  for (const gfx::QuadF& quad : quads) {
++    rects.push_back(FingerprintRect(quad.BoundingBox()));
++  }
++  return MakeGarbageCollected<DOMRectList>(rects);
+ }
+ 
+ DOMRect* Range::getBoundingClientRect() const {
+   // TODO(crbug.com/1499981): This should be removed once synchronized scrolling
+   // impact is understood.
+   SyncScrollAttemptHeuristic::DidAccessScrollOffset();
+-  return DOMRect::FromRectF(BoundingRect());
++  return DOMRect::FromRectF(FingerprintRect(BoundingRect()));
+ }
+ 
+ // TODO(editing-dev): We should make
+diff --git a/third_party/blink/renderer/core/html/build.gni b/third_party/blink/renderer/core/html/build.gni
+index cc2315ba40..80e88df058 100644
+--- a/third_party/blink/renderer/core/html/build.gni
++++ b/third_party/blink/renderer/core/html/build.gni
+@@ -13,6 +13,8 @@ blink_core_sources_html = [
+   "anchor_element_utils.h",
+   "blocking_attribute.cc",
+   "blocking_attribute.h",
++  "fingerprint_core.cc",
++  "fingerprint_core.h",
+   "canvas/canvas_async_blob_creator.cc",
+   "canvas/canvas_async_blob_creator.h",
+   "canvas/canvas_context_creation_attributes_core.cc",
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+index b291deceaa..125dc161c1 100644
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h"
+ 
++#include "third_party/blink/renderer/core/html/fingerprint_core.h"
++
+ #include "base/location.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+@@ -176,7 +178,8 @@ CanvasAsyncBlobCreator::CanvasAsyncBlobCreator(
+   // We use pixmap to access the image pixels. Make the image unaccelerated if
+   // necessary. May return nullptr if GPU context lost or readback buffer
+   // allocation failed.
+-  image_ = image->MakeUnaccelerated();
++  // toBlob and OffscreenCanvas.convertToBlob: same noise as getImageData.
++  image_ = FingerprintCanvasImage(image->MakeUnaccelerated());
+ 
+   if (image_) {
+     skia_image_ = image_->PaintImageForCurrentFrame().GetSwSkImage();
+diff --git a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+index 09c4ad490c..a443e25c02 100644
+--- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
++++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+@@ -27,6 +27,8 @@
+ 
+ #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
+ 
++#include "third_party/blink/renderer/core/html/fingerprint_core.h"
++
+ #include <math.h>
+ 
+ #include <limits>
+@@ -1477,7 +1479,8 @@ String HTMLCanvasElement::ToDataURLInternal(
+   ImageEncodingMimeType encoding_mime_type =
+       ImageEncoderUtils::ToEncodingMimeType(mime_type);
+ 
+-  scoped_refptr<StaticBitmapImage> image_bitmap = Snapshot(source_buffer);
++  scoped_refptr<StaticBitmapImage> image_bitmap =
++      FingerprintCanvasImage(Snapshot(source_buffer));
+   if (image_bitmap) {
+     std::unique_ptr<ImageDataBuffer> data_buffer =
+         ImageDataBuffer::Create(image_bitmap);
+diff --git a/third_party/blink/renderer/core/html/canvas/text_metrics.cc b/third_party/blink/renderer/core/html/canvas/text_metrics.cc
+index 83a423242b..cae358c28c 100644
+--- a/third_party/blink/renderer/core/html/canvas/text_metrics.cc
++++ b/third_party/blink/renderer/core/html/canvas/text_metrics.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/html/canvas/text_metrics.h"
+ 
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
++
+ #include "third_party/blink/renderer/bindings/core/v8/v8_canvas_text_align.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_canvas_text_baseline.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_text_cluster_options.h"
+@@ -118,6 +120,12 @@ void TextMetrics::InitFromShapedText() {
+ 
+ void TextMetrics::PopulateVerticalMetrics(const SimpleFontData& font_data,
+                                           const gfx::RectF& glyph_bounds) {
++  // Seeded font-metrics noise, identical in windows and OffscreenCanvas.
++  width_ = fingerprint::PerturbGeometry(width_, fingerprint::Kind::kFont);
++  actual_bounding_box_left_ = fingerprint::PerturbGeometry(
++      actual_bounding_box_left_, fingerprint::Kind::kFont);
++  actual_bounding_box_right_ = fingerprint::PerturbGeometry(
++      actual_bounding_box_right_, fingerprint::Kind::kFont);
+   const FontMetrics& font_metrics = font_data.GetFontMetrics();
+   const float ascent = font_metrics.FloatAscent(
+       FontBaseline::kAlphabetic, FontMetrics::ApplyBaselineTable(true));
+diff --git a/third_party/blink/renderer/core/html/fingerprint_core.cc b/third_party/blink/renderer/core/html/fingerprint_core.cc
+new file mode 100644
+index 0000000000..21e62a8576
+--- /dev/null
++++ b/third_party/blink/renderer/core/html/fingerprint_core.cc
+@@ -0,0 +1,56 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/core/html/fingerprint_core.h"
++
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
++#include "third_party/blink/renderer/platform/graphics/static_bitmap_image.h"
++#include "third_party/blink/renderer/platform/graphics/unaccelerated_static_bitmap_image.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkImage.h"
++
++namespace blink {
++
++scoped_refptr<StaticBitmapImage> FingerprintCanvasImage(
++    scoped_refptr<StaticBitmapImage> image) {
++  if (!image || !fingerprint::Enabled(fingerprint::Kind::kCanvas)) {
++    return image;
++  }
++  // GPU canvases have no CPU pixels until read back.
++  scoped_refptr<StaticBitmapImage> cpu_image = image->MakeUnaccelerated();
++  sk_sp<SkImage> source =
++      cpu_image ? cpu_image->PaintImageForCurrentFrame().GetSwSkImage()
++                : nullptr;
++  if (!source || (source->colorType() != kRGBA_8888_SkColorType &&
++                  source->colorType() != kBGRA_8888_SkColorType)) {
++    return image;
++  }
++  // Unpremultiplied RGBA, like ImageData, so both paths see the same values.
++  SkBitmap bitmap;
++  if (!bitmap.tryAllocPixels(SkImageInfo::Make(
++          source->width(), source->height(), kRGBA_8888_SkColorType,
++          kUnpremul_SkAlphaType, source->refColorSpace())) ||
++      !source->readPixels(bitmap.pixmap(), 0, 0)) {
++    return image;
++  }
++  fingerprint::PerturbPixels(
++      UNSAFE_TODO(base::span(static_cast<uint8_t*>(bitmap.getPixels()),
++                             bitmap.computeByteSize())),
++      bitmap.width(), bitmap.height(), bitmap.rowBytes(), 0, 0);
++  bitmap.setImmutable();
++  return UnacceleratedStaticBitmapImage::Create(
++      SkImages::RasterFromBitmap(bitmap), image->Orientation(),
++      image->GetHdrMetadata());
++}
++
++gfx::RectF FingerprintRect(const gfx::RectF& rect) {
++  return gfx::RectF(fingerprint::PerturbGeometry(rect.x()),
++                    fingerprint::PerturbGeometry(rect.y()),
++                    fingerprint::PerturbGeometry(rect.width()),
++                    fingerprint::PerturbGeometry(rect.height()));
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/core/html/fingerprint_core.h b/third_party/blink/renderer/core/html/fingerprint_core.h
+new file mode 100644
+index 0000000000..56fb50fb06
+--- /dev/null
++++ b/third_party/blink/renderer/core/html/fingerprint_core.h
+@@ -0,0 +1,28 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_HTML_FINGERPRINT_CORE_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_HTML_FINGERPRINT_CORE_H_
++
++#include "base/memory/scoped_refptr.h"
++#include "third_party/blink/renderer/core/core_export.h"
++#include "ui/gfx/geometry/rect_f.h"
++
++namespace blink {
++
++class StaticBitmapImage;
++
++// Copy of a canvas snapshot with the seeded canvas noise, for toDataURL,
++// toBlob and OffscreenCanvas.convertToBlob: the same pixels get the same
++// noise as getImageData. Returns `image` itself when canvas noise is off or
++// the image is not 8 bits per channel.
++CORE_EXPORT scoped_refptr<StaticBitmapImage> FingerprintCanvasImage(
++    scoped_refptr<StaticBitmapImage> image);
++
++// getClientRects / getBoundingClientRect geometry with the seeded noise.
++CORE_EXPORT gfx::RectF FingerprintRect(const gfx::RectF& rect);
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_HTML_FINGERPRINT_CORE_H_
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+index 95fa446219..237ece28e2 100644
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h"
+ 
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
++#include "base/compiler_specific.h"
++
+ #include <inttypes.h>
+ 
+ #include <cmath>
+@@ -1516,6 +1519,16 @@ ImageData* BaseRenderingContext2D::getImageDataInternal(
+       SkIRect bounds =
+           snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
+       DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
++    } else if (image_data_pixmap.colorType() == kRGBA_8888_SkColorType ||
++               image_data_pixmap.colorType() == kBGRA_8888_SkColorType) {
++      // Seeded noise by position in the canvas: any sub-rectangle reads the
++      // same values as a full read, in windows and workers alike.
++      fingerprint::PerturbPixels(
++          UNSAFE_TODO(base::span(
++              static_cast<uint8_t*>(image_data_pixmap.writable_addr()),
++              image_data_pixmap.computeByteSize())),
++          image_data_pixmap.width(), image_data_pixmap.height(),
++          image_data_pixmap.rowBytes(), sx, sy);
+     }
+   }
+ 
+diff --git a/third_party/blink/renderer/modules/webaudio/analyser_node.cc b/third_party/blink/renderer/modules/webaudio/analyser_node.cc
+index 4bc4b15f4b..970e70881d 100644
+--- a/third_party/blink/renderer/modules/webaudio/analyser_node.cc
++++ b/third_party/blink/renderer/modules/webaudio/analyser_node.cc
+@@ -25,6 +25,8 @@
+ 
+ #include "third_party/blink/renderer/modules/webaudio/analyser_node.h"
+ 
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
++
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_analyser_options.h"
+ #include "third_party/blink/renderer/modules/webaudio/analyser_handler.h"
+ #include "third_party/blink/renderer/modules/webaudio/audio_graph_tracer.h"
+@@ -126,6 +128,7 @@ double AnalyserNode::smoothingTimeConstant() const {
+ void AnalyserNode::getFloatFrequencyData(NotShared<DOMFloat32Array> array) {
+   GetAnalyserHandler().GetFloatFrequencyData(array.Get(),
+                                              context()->currentTime());
++  fingerprint::PerturbAudio(array.Get()->AsSpan(), 1u << 16);
+ }
+ 
+ void AnalyserNode::getByteFrequencyData(NotShared<DOMUint8Array> array) {
+@@ -135,6 +138,7 @@ void AnalyserNode::getByteFrequencyData(NotShared<DOMUint8Array> array) {
+ 
+ void AnalyserNode::getFloatTimeDomainData(NotShared<DOMFloat32Array> array) {
+   GetAnalyserHandler().GetFloatTimeDomainData(array.Get());
++  fingerprint::PerturbAudio(array.Get()->AsSpan(), (1u << 16) + 1);
+ }
+ 
+ void AnalyserNode::getByteTimeDomainData(NotShared<DOMUint8Array> array) {
+diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+index 3200c4522c..54e64b44f8 100644
+--- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+@@ -25,6 +25,8 @@
+ 
+ #include "third_party/blink/renderer/modules/webaudio/offline_audio_context.h"
+ 
++#include "third_party/blink/public/common/fingerprint/fingerprint.h"
++
+ #include <optional>
+ 
+ #include "base/metrics/histogram_functions.h"
+@@ -579,6 +581,13 @@ void OfflineAudioContext::OnChunkRendered() {
+   CHECK(rendered_buffer);
+   // Keep the target queued across `Resolve()` so synchronous thenable getters
+   // can enqueue more chunks without starting a duplicate render.
++  // Seeded noise, once per rendered buffer: getChannelData() and
++  // copyFromChannel() then read the same stable values.
++  for (unsigned channel = 0; channel < rendered_buffer->numberOfChannels();
++       ++channel) {
++    fingerprint::PerturbAudio(
++        rendered_buffer->getChannelData(channel).Get()->AsSpan(), channel);
++  }
+   resolver->Resolve(rendered_buffer.Get());
+ 
+   if (IsContextCleared() ||
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+index c6ce668202..a9fd2d6baa 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -5528,6 +5528,18 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
+     }
+     ContextGL()->ReadPixels(x, y, width, height, format, type, data);
+   }
++  if (format == GL_RGBA && type == GL_UNSIGNED_BYTE && width > 0 &&
++      height > 0) {
++    // GL rows go bottom-up; on the default framebuffer, map them to canvas
++    // rows so readPixels and toDataURL get the same noise.
++    // shortcut: assumes tightly packed rows (ignores WebGL2 PACK_ROW_LENGTH
++    // and PACK_SKIP_*), handle them if a site relies on those.
++    int canvas_height = GetDrawingBuffer()->Size().height();
++    fingerprint::PerturbPixels(
++        UNSAFE_TODO(base::span(data, static_cast<size_t>(width) * height * 4)),
++        width, height, static_cast<size_t>(width) * 4, x,
++        framebuffer ? y : canvas_height - 1 - y, framebuffer ? 1 : -1);
++  }
+ }
+ 
+ void WebGLRenderingContextBase::RenderbufferStorageImpl(

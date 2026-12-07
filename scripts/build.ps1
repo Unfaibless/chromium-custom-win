@@ -30,11 +30,14 @@ if (-not (Test-Path depot_tools)) {
 }
 $env:PATH = "$WorkDir\depot_tools;$env:PATH"
 
-# Sources, patches and gn gen, once per version.
-# shortcut: the marker holds only the version; delete it locally to re-apply changed patches.
+# Sources, patches and gn gen, once per version and patch set: editing, adding or removing a
+# patch re-applies them all on the pristine tag, and only the files they touch get recompiled.
+$Patches = @(Get-ChildItem "$Root\patches" -Filter *.patch | Sort-Object Name)
+$State = (@($Version) + ($Patches | ForEach-Object { "$($_.Name):$((Get-FileHash $_.FullName).Hash)" })) -join ' '
 $Marker = "$WorkDir\setup-done.txt"
-$Fresh = (Get-Content $Marker -ErrorAction Ignore) -ne $Version
-if ($Fresh) {
+$Previous = Get-Content $Marker -ErrorAction Ignore
+$Fresh = $Previous -ne $State
+if ($Fresh -and "$Previous".Split(' ')[0] -ne $Version) {
     gclient --version  # first run bootstraps depot_tools' python/git
     # PGO profiles are required by is_official_build.
     @"
@@ -47,10 +50,16 @@ solutions = [{
 }]
 "@ | Set-Content .gclient -Encoding utf8NoBOM
     gclient sync --revision "src@refs/tags/$Version" --no-history --reset
-
-    Get-ChildItem "$Root\patches" -Filter *.patch | Sort-Object Name | ForEach-Object {
-        Write-Host "Patch: $($_.Name)"
-        git -C src apply --verbose $_.FullName
+}
+if ($Fresh) {
+    # Back to the pristine tag, dropping earlier patches and the files they added.
+    # Discards manual edits under src; ignored files (out\, hook outputs) are kept.
+    git -C src reset --hard --quiet
+    git -C src clean -fd --quiet
+    foreach ($Patch in $Patches) {
+        Write-Host "Patch: $($Patch.Name)"
+        git -C src apply --check $Patch.FullName
+        git -C src apply $Patch.FullName
     }
 
     New-Item -ItemType Directory -Force src\out\Default | Out-Null
@@ -83,7 +92,7 @@ if ($Fresh) {
     Push-Location src
     gn gen out\Default
     Pop-Location
-    $Version | Set-Content $Marker
+    $State | Set-Content $Marker
 }
 
 # Build until done or until StopAt. On timeout, Ctrl+Break makes siso/ninja stop cleanly and keep
