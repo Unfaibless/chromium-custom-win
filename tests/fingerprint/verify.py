@@ -26,6 +26,7 @@ RUNS = {
     "B": ["--fingerprint=2002", "--fingerprint-platform=windows", "--fingerprint-brand=Edge",
           "--fingerprint-memory=16", "--fingerprint-hardware-concurrency=8", "--timezone=America/New_York"],
     "mac": ["--fingerprint=1001", "--fingerprint-platform=macos"],
+    "seed": ["--fingerprint=3003"],  # no explicit CPU/RAM/GPU flags
     "real": [],
 }
 # Values a seed (or the launcher's per-profile flags) must change.
@@ -100,6 +101,13 @@ def main():
             failures.append(f"{name}: timezone {data[name]['window'].get('timezone')!r}, expected {want!r}")
     if "Apple" not in str(data["mac"]["window"].get("webglRenderer")):
         failures.append(f"mac: webglRenderer not Apple: {data['mac']['window'].get('webglRenderer')!r}")
+    seed, real_win = data["seed"]["window"], data["real"]["window"]
+    if seed.get("hardwareConcurrency") not in (4, 6, 8, 12):
+        failures.append(f"seed: hardwareConcurrency {seed.get('hardwareConcurrency')!r} not derived")
+    if seed.get("deviceMemory") not in (4, 8, 16):
+        failures.append(f"seed: deviceMemory {seed.get('deviceMemory')!r} not derived")
+    if seed.get("webglRenderer") == real_win.get("webglRenderer"):
+        failures.append(f"seed: webglRenderer is the real GPU: {seed.get('webglRenderer')!r}")
     for key, value in a.items():
         if isinstance(value, str) and value.startswith("ERR"):
             failures.append(f"A: {key} raised {value}")
