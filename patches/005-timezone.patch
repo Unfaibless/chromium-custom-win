@@ -69,7 +69,7 @@ index 5851ef75ab..2110b26bb5 100644
    if (*timezone_ == *new_zone) {
      return;
 diff --git a/third_party/blink/public/common/fingerprint/fingerprint.h b/third_party/blink/public/common/fingerprint/fingerprint.h
-index 26aa97f0f0..4f3d8df160 100644
+index 270eb14fc8..a0dd093f96 100644
 --- a/third_party/blink/public/common/fingerprint/fingerprint.h
 +++ b/third_party/blink/public/common/fingerprint/fingerprint.h
 @@ -40,12 +40,15 @@ inline constexpr char kGpuRenderer[] = "fingerprint-gpu-renderer";

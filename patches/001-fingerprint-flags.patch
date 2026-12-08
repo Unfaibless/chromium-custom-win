@@ -36,10 +36,10 @@ index debd85e087..2624a94c51 100644
      "fetch/fetch_api_request_body_mojom_traits.cc",
 diff --git a/third_party/blink/common/fingerprint/fingerprint.cc b/third_party/blink/common/fingerprint/fingerprint.cc
 new file mode 100644
-index 0000000000..0c3f976f9b
+index 0000000000..20c73ea082
 --- /dev/null
 +++ b/third_party/blink/common/fingerprint/fingerprint.cc
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,481 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -452,30 +452,45 @@ index 0000000000..0c3f976f9b
 +        static_cast<size_t>(index / width) * row_bytes + (index % width) * 4,
 +        4u);
 +  };
++  // One pixel on an anti-aliased edge, blue +/-1: enough to change any hash,
++  // invisible to noise detectors. An edge pixel is semi-transparent
++  // (0 < alpha < 255) or, on opaque images, a colour step between two
++  // different horizontal neighbours. Flat fills are never touched.
++  auto rgb = [&](uint64_t i) {
++    base::span<uint8_t> px = pixel(i);
++    return static_cast<uint32_t>(px[0]) << 16 | px[1] << 8 | px[2];
++  };
 +  uint64_t total = static_cast<uint64_t>(width) * height;
-+  uint64_t opaque = 0;
-+  for (uint64_t i = 0; i < total; ++i) {
-+    opaque += pixel(i)[3] != 0;
-+  }
-+  if (!opaque) {
-+    return;  // blank stays blank
-+  }
-+  // 2 to 4 non-transparent pixels, each one RGB channel +/-1: too few for
-+  // noise detectors, enough to change any hash. Picks depend on the seed and
-+  // the image, so the same canvas always reads the same.
-+  uint64_t base = Hash(kDomainCanvas, opaque ^ (total << 32));
-+  uint64_t picks = std::min<uint64_t>(2 + base % 3, opaque);
-+  for (uint64_t n = 0; n < picks; ++n) {
-+    uint64_t h = Hash(kDomainCanvas, base + n);
-+    // Evenly spaced from a seeded start, so no pixel is picked twice.
-+    uint64_t target = (base / 3 + n * (opaque / picks)) % opaque;
++  auto soft = [&](uint64_t i) {
++    uint8_t a = pixel(i)[3];
++    return a != 0 && a != 255;
++  };
++  auto step = [&](uint64_t i) {
++    uint64_t x = i % width;
++    if (x == 0 || x + 1 == static_cast<uint64_t>(width) || !pixel(i)[3]) {
++      return false;
++    }
++    uint32_t left = rgb(i - 1), mid = rgb(i), right = rgb(i + 1);
++    return left != mid && mid != right && left != right;
++  };
++  auto pick = [&](auto is_edge) {
++    uint64_t edges = 0;
++    for (uint64_t i = 0; i < total; ++i) {
++      edges += is_edge(i);
++    }
++    if (!edges) {
++      return false;
++    }
++    uint64_t target = Hash(kDomainCanvas, edges ^ (total << 32)) % edges;
 +    for (uint64_t i = 0;; ++i) {
-+      if (pixel(i)[3] && !target--) {
-+        uint8_t& channel = pixel(i)[(h >> 2) % 3];
-+        channel ^= 1;  // +1 on even values, -1 on odd ones
-+        break;
++      if (is_edge(i) && !target--) {
++        pixel(i)[2] ^= 1;  // +1 on even values, -1 on odd ones
++        return true;
 +      }
 +    }
++  };
++  if (!pick(soft)) {
++    pick(step);
 +  }
 +}
 +
@@ -520,10 +535,10 @@ index 5fa29cbf5c..49f00ef718 100644
      "fingerprinting_protection/noise_token.h",
 diff --git a/third_party/blink/public/common/fingerprint/fingerprint.h b/third_party/blink/public/common/fingerprint/fingerprint.h
 new file mode 100644
-index 0000000000..26aa97f0f0
+index 0000000000..270eb14fc8
 --- /dev/null
 +++ b/third_party/blink/public/common/fingerprint/fingerprint.h
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,109 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -606,10 +621,11 @@ index 0000000000..26aa97f0f0
 +// - Linux profile: nullptr.
 +BLINK_COMMON_EXPORT const GpuProfile* GpuFor(std::string_view real_name);
 +
-+// Canvas: changes one RGB channel by +/-1 on 2 to 4 non-transparent pixels,
-+// chosen by the seed and the image size and coverage. `origin_*`/`y_step`
++// Canvas: changes the blue channel by +/-1 on one anti-aliased edge pixel
++// (0 < alpha < 255, else an opaque colour step between two different
++// neighbours), chosen by the seed and the image; never on a flat fill. `origin_*`/`y_step`
 +// are unused, kept for the callers.
-+// `pixels` holds 4-byte pixels with alpha last (RGBA or BGRA), rows of
++// `pixels` holds 4-byte RGBA pixels, rows of
 +// `row_bytes`; row r maps to canvas row origin_y + r * y_step.
 +BLINK_COMMON_EXPORT void PerturbPixels(base::span<uint8_t> pixels,
 +                                       int width,
